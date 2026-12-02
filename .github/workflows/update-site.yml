@@ -1,9 +1,13 @@
-name: Update AVERO website
+name: Update Upright website
 
 on:
   workflow_dispatch:
-  # Automatic updates paused while recurring production failures are investigated.
-  # Manual runs remain available; the last published website stays online.
+    inputs:
+      publish_once_while_paused:
+        description: 'Publish once while keeping automatic updates paused'
+        type: boolean
+        default: false
+  # Production is paused at the owner's request. No automatic triggers.
 
 permissions:
   contents: read
@@ -26,7 +30,27 @@ jobs:
       AVERO_SOURCE_REPOSITORY: ${{ vars.AVERO_SOURCE_REPOSITORY || 'codylukejones1-stack/avero.' }}
       AVERO_AUTOMATION_ENABLED: '0'
     steps:
+      - name: Check out public website repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: website
+          token: ${{ github.token }}
+          persist-credentials: true
+      - name: Check whether updates are paused
+        id: update_gate
+        env:
+          PUBLISH_ONCE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_once_while_paused == true }}
+        shell: bash
+        run: |
+          if [[ -f website/UPRIGHT_UPDATES_PAUSED.json && "$PUBLISH_ONCE" != true ]]; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::Upright updates are paused. The last published website remains online.'
+            echo 'Upright updates are paused; no refresh or publication was attempted.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          fi
       - name: Validate private-source connection
+        if: ${{ steps.update_gate.outputs.enabled == 'true' }}
         env:
           SOURCE_TOKEN: ${{ secrets.AVERO_SOURCE_TOKEN }}
         shell: bash
@@ -41,13 +65,8 @@ jobs:
             echo '::error::The public website repository must be separate from the private source repository.'
             exit 1
           fi
-      - name: Check out public website repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          path: website
-          token: ${{ github.token }}
-          persist-credentials: true
       - name: Check out private application source
+        if: ${{ steps.update_gate.outputs.enabled == 'true' }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ env.AVERO_SOURCE_REPOSITORY }}
@@ -56,14 +75,17 @@ jobs:
           token: ${{ secrets.AVERO_SOURCE_TOKEN }}
           persist-credentials: true
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ steps.update_gate.outputs.enabled == 'true' }}
         with:
           python-version: '3.12'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ steps.update_gate.outputs.enabled == 'true' }}
         with:
           node-version: '22'
       # No Actions artifacts/cache services. Source, models, caches and ledger
       # remain private. Only the compiled website and published JSON are public.
       - name: Build from private source and preserve private history
+        if: ${{ steps.update_gate.outputs.enabled == 'true' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           VITE_PUBLIC_SITE: 'true'
@@ -78,7 +100,8 @@ jobs:
             # Unexpected tracebacks can contain private source lines. Keep all
             # command output on this ephemeral runner; never upload these logs.
             if ! "$@" >"$RUNNER_TEMP/avero-${stage}.log" 2>&1; then
-              echo "::error::AVERO ${stage} failed. Private build diagnostics were not published. Check the source connection and rerun."
+              printf '{"status":"failed","stage":"%s","code":"PRIVATE_STAGE_FAILED"}\n' "$stage" > "$RUNNER_TEMP/upright-publication-status.json"
+              echo "::error::Upright ${stage} failed. Private build diagnostics were not published. Check the source connection and rerun."
               exit 1
             fi
           }
@@ -88,8 +111,61 @@ jobs:
           private_step save python source/deployment/state_store.py save --repository "$GITHUB_WORKSPACE/source" --state-dir "$PRIVATE_STATE_DIR"
           private_step browser-dependencies npm ci --prefix source/frontend
           private_step browser-build npm run build --prefix source/frontend
+          export UPRIGHT_PUBLISH_STATUS="$RUNNER_TEMP/upright-publication-status.json"
           if ! python source/deployment/publish_pages.py --repository "$GITHUB_WORKSPACE/website" --site-dir "$GITHUB_WORKSPACE/source/frontend/dist" --github-repository "$GITHUB_REPOSITORY" >"$RUNNER_TEMP/avero-pages.log" 2>&1; then
-            echo '::error::Website publication was not confirmed. In the public website repository, check Settings > Pages > Deploy from a branch > gh-pages / (root), then rerun. Private diagnostics were not published.'
+            echo '::error::Website publication failed. A safe stage/code will be recorded and automatic updates paused. Private diagnostics were not published.'
             exit 1
           fi
-          echo 'AVERO website files saved and Pages build requested. Check Settings > Pages for the actual deployment result and URL.'
+          echo 'Upright website files saved and Pages build requested. Check Settings > Pages for the actual deployment result and URL.'
+      - name: Pause automatic updates after a failure
+        if: ${{ failure() }}
+        env:
+          PAUSE_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, re
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.error import HTTPError
+          from urllib.request import Request, urlopen
+          stages = {"dependencies", "restore", "data", "save", "browser-dependencies", "browser-build", "validate_static_files", "read_public_branch", "push_public_branch", "request_pages_build"}
+          codes = {"PRIVATE_STAGE_FAILED", "STATE_ERROR", "GIT_ACCESS_DENIED", "REMOTE_CHANGED", "GIT_FILE_TOO_LARGE", "PUBLIC_FILE_TOO_LARGE", "GIT_PACK_TOO_LARGE", "GIT_TRANSPORT_FAILURE", "GIT_FAILED", "PAGES_REQUEST_REJECTED", "PAGES_CONNECTION_FAILURE"}
+          try:
+              info = json.loads((Path(os.environ["RUNNER_TEMP"]) / "upright-publication-status.json").read_text())
+          except (OSError, ValueError):
+              info = {}
+          if not isinstance(info, dict):
+              info = {}
+          stage = info.get("stage") if isinstance(info.get("stage"), str) and info["stage"] in stages else "unknown"
+          code = info.get("code") if isinstance(info.get("code"), str) and info["code"] in codes else "UPDATE_FAILED"
+          repository = os.environ["GITHUB_REPOSITORY"]
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+              raise SystemExit("Invalid public repository identity")
+          marker = {"paused": True, "reason": "A production update failed", "stage": stage, "code": code,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "run_url": f"https://github.com/{repository}/actions/runs/{os.environ['GITHUB_RUN_ID']}"}
+          if type(info.get("http_status")) is int and 100 <= info["http_status"] <= 599:
+              marker["http_status"] = info["http_status"]
+          url = f"https://api.github.com/repos/{repository}/contents/UPRIGHT_UPDATES_PAUSED.json"
+          headers = {"Accept": "application/vnd.github+json", "Authorization": "Bearer " + os.environ["PAUSE_TOKEN"], "X-GitHub-Api-Version": "2022-11-28"}
+          try:
+              sha = None
+              try:
+                  with urlopen(Request(url, headers=headers), timeout=30) as response:
+                      sha = json.load(response)["sha"]
+              except HTTPError as error:
+                  if error.code != 404:
+                      raise
+              body = {"message": "Pause Upright updates after a failed run", "content": base64.b64encode((json.dumps(marker, indent=2) + "\n").encode()).decode()}
+              if sha:
+                  body["sha"] = sha
+              with urlopen(Request(url, data=json.dumps(body).encode(), headers=headers, method="PUT"), timeout=30) as response:
+                  if response.status not in (200, 201):
+                      raise RuntimeError("Pause was not confirmed")
+          except Exception:
+              raise SystemExit("Automatic pause could not be saved. Keep scheduled updates disabled.") from None
+          print(f"::error::Upright update failed during {stage} ({code}). Subsequent automatic updates are paused.")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"Upright updates paused after a failure. Stage: `{stage}`. Code: `{code}`. The last published site remains online.\n")
+          PY
