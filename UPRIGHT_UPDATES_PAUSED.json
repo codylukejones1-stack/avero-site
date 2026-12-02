@@ -1,0 +1,6 @@
+{
+  "paused": true,
+  "reason": "Paused at owner request while recurring publication failures are investigated.",
+  "updated_at": "2026-12-02T14:44:00Z",
+  "last_failed_run": "https://github.com/codylukejones1-stack/avero-site/actions/runs/46899133990"
+}
